@@ -1,0 +1,8 @@
+{
+  "name": "terminallylazy/prompt_suggestion",
+  "title": "Prompt Suggestion",
+  "description": "Suggest a follow-up in the empty composer. Tab to edit, Esc to dismiss. Uses an extra model request.",
+  "version": "0.1.0",
+  "a0lite": ">=0.10.1,<1",
+  "disabled": true
+}
