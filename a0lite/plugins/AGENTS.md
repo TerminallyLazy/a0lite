@@ -49,3 +49,4 @@ subprocess.run(["uv", "pip", "install", "--python", sys.executable, "requests"],
 | Child | Scope |
 | --- | --- |
 | [a0lite/AGENTS.md](a0lite/AGENTS.md) | The bundled plugins: `acp`, `anthropic`, `codex`, `gemini`, `goal`, `transcript`, `image`, `heal`, `update`, `tips` |
+| [terminallylazy/AGENTS.md](terminallylazy/AGENTS.md) | Optional plugins bundled by this fork: `prompt_suggestion` |
