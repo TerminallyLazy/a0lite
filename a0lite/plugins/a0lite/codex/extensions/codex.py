@@ -1,7 +1,4 @@
-"""A ChatGPT subscription as a provider: sign in with a code in the browser, models over the Responses API of Codex.
-
-It brings the provider `codex`, and serves any provider with `"api": "codex"`. The tokens are kept in `.env` like API keys.
-"""
+"""The OpenAI Responses API, with an API key or a ChatGPT subscription through Codex."""
 
 import asyncio
 import base64
@@ -26,6 +23,15 @@ PRESET = {
     "key": "",
     "reasoning": {"field": "reasoning/effort"},
 }
+RESPONSES = {
+    "title": "OpenAI Responses",
+    "description": "OpenAI pay-as-you-go Responses API",
+    "url": "https://api.openai.com/v1",
+    "api": "responses",
+    "key": "$OPENAI_API_KEY",
+    "reasoning": {"field": "reasoning/effort"},
+}
+ASTRA = "gpt-6.3-astra"
 AUTH = "https://auth.openai.com"
 CLIENT = "app_EMoamEEZ73f0CkXaXp7hrann"  # the Codex command line's, which the subscription is open to
 VERSION = "1.0.0"  # the client version the list of models is asked for
@@ -132,6 +138,13 @@ async def models(call: Call) -> None:
             call.result = sorted(model["slug"] for model in json.load(response)["models"])
 
 
+@after("extensions.reasoning.modes")
+def modes(call: Call) -> None:
+    provider, model = llm.current()
+    if provider.api in ("codex", "responses") and model == ASTRA:
+        call.result["persistent"] = ("reasoning/experimental/persistent/deadline", "24h")
+
+
 def part(piece: dict, role: str) -> dict:
     """A content part of a message the way the Responses API names it."""
     if piece["type"] == "image_url":
@@ -139,12 +152,16 @@ def part(piece: dict, role: str) -> dict:
     return {"type": "output_text" if role == "assistant" else "input_text", "text": piece["text"]}
 
 
-def items(messages: list[dict]) -> list[dict]:
+def items(messages: list[dict], replay: str = "", reasoning: str = "codex.reasoning") -> list[dict]:
     """The conversation behind its system prompt as input of the Responses API."""
     found = []
     for message in messages:
         role, content, calls = message["role"], message.get("content") or "", message.get("tool_calls") or []
-        found += message.get("_extras", {}).get("codex.reasoning", [])  # ahead of the calls it led to
+        extras = message.get("_extras", {})
+        if replay and replay in extras:
+            found.extend(extras[replay])
+            continue
+        found += extras.get(reasoning, [])  # ahead of the calls it led to
         if role == "tool":
             found.append({"type": "function_call_output", "call_id": message["tool_call_id"], "output": content})
         elif role != "system" and content:
@@ -155,41 +172,113 @@ def items(messages: list[dict]) -> list[dict]:
     return found
 
 
+def persistent(body: dict) -> bool:
+    """Check the stateless HTTP contract before starting a potentially day-long turn."""
+    reasoning = body["reasoning"]
+    if reasoning.get("effort") == "persistent":
+        raise ValueError(f"Select {ASTRA} and run /reasoning persistent instead of setting effort to persistent.")
+    mode = reasoning.get("experimental", {}).get("persistent")
+    if mode is None:
+        return False
+    if body["model"] != ASTRA or not isinstance(mode, dict) or mode.get("deadline") != "24h":
+        raise ValueError(f'Persistent reasoning requires {ASTRA} and deadline "24h".')
+    if reasoning.get("effort") is not None or "reasoning_effort" in body:
+        raise ValueError("Persistent reasoning cannot use effort. Run /reasoning persistent to clear it.")
+    if "conversation" in body or "truncation" in body or body.get("multi_agent", {}).get("enabled"):
+        raise ValueError("Persistent reasoning cannot use conversation, truncation or multi_agent.")
+    if "input" in body or "previous_response_id" in body:
+        raise ValueError("Persistent reasoning needs A0 Lite to supply the full input history.")
+    if body["store"] or not body["stream"] or body.get("background"):
+        raise ValueError("Persistent reasoning in A0 Lite requires stateless foreground streaming.")
+    return True
+
+
+async def stream(provider: llm.Provider, body: dict, persistent: bool):
+    """Don't retry an accepted persistent run, or mistake a refused clock for a lack of function calling."""
+    options = {"timeout": 24 * 3600 + llm.TIMEOUT} if persistent else {}
+    started = False
+    try:
+        async for event in llm.events(provider, "/responses", body, **options):
+            started = True
+            kind, response = event.get("type"), event.get("response") or {}
+            if error := event if kind == "error" else response.get("error"):
+                raise RuntimeError(f"{provider.name}: {error.get('message') or error}")
+            if persistent and kind in ("response.incomplete", "response.failed"):
+                reason = (response.get("incomplete_details") or {}).get("reason") or kind
+                raise ValueError(f"{provider.name}: persistent response did not finish: {reason}")
+            yield event
+            if kind == "response.completed":
+                return
+        if persistent:
+            raise ValueError(f"{provider.name}: persistent response ended before completion")
+    except llm.LOST as error:
+        if not persistent or not started:
+            raise
+        raise ValueError(f"{provider.name}: persistent response interrupted: {error}") from error
+    except RuntimeError as error:
+        if not persistent:
+            raise
+        raise ValueError(str(error)) from error
+
+
 async def responses(provider: llm.Provider, model: str, messages: list[dict], on_text, tools) -> dict:
-    """`POST /responses`, streamed. Nothing is stored there, so the reasoning comes back encrypted and is sent again."""
+    """Stream POST /responses. Persistent turns replay the exact output, including the original UTC cutoff."""
     llm.usage.clear()
+    body = {"model": model, "stream": True, "store": False, "include": ["reasoning.encrypted_content"], **provider.body}
+    body["reasoning"] = {"summary": "auto", **body.get("reasoning", {})}
+    functions = [{"type": "function", **tool["function"]} for tool in tools or []]
+    replay = ""
+    if persistent(body):
+        replay = f"codex.output.{provider.name}"
+        if "reasoning.encrypted_content" not in body["include"]:
+            body["include"] = [*body["include"], "reasoning.encrypted_content"]
+        hosted = [tool for tool in body.get("tools", []) if tool["type"] != "clock"]
+        body["tools"] = [*functions, *hosted, {"type": "clock"}]
+    elif functions:
+        body.setdefault("tools", functions)
     system = "\n\n".join(message["content"] for message in messages if message["role"] == "system")
-    asked = {"model": model, "input": items(messages), "stream": True, "store": False}
-    if system and "instructions" not in provider.body:  # GPT-6.2+ appends instructions after the cacheable input
-        asked["input"].insert(0, {"role": "developer", "content": system})
-    if tools:
-        asked["tools"] = [{"type": "function", **tool["function"]} for tool in tools]
-    body = {**asked, "include": ["reasoning.encrypted_content"], **provider.body}
-    body["reasoning"] = {"summary": "auto", **body.get("reasoning", {})}  # the reasoning itself stays with the provider
-    reply, reasoning = {"role": "assistant", "content": ""}, []
-    async for event in llm.events(provider, "/responses", body):
+    kept = "codex.reasoning" if provider.api == "codex" else f"codex.reasoning.{provider.name}"
+    history = items(messages, replay, kept)
+    if system and "instructions" not in body:  # GPT-6.2+ appends instructions after the cacheable input
+        history.insert(0, {"role": "developer", "content": system})
+    body.setdefault("input", history)
+    reply, output = {"role": "assistant", "content": ""}, []
+    async for event in stream(provider, body, bool(replay)):
         kind, item, response = event.get("type"), event.get("item") or {}, event.get("response") or {}
-        if error := event if kind == "error" else response.get("error"):
-            raise RuntimeError(f"{provider.name}: {error.get('message') or error}")
         text = event["delta"] if kind == "response.output_text.delta" else ""
         if text := text if reply["content"] else text.lstrip():  # a reply does not start with white space
             reply["content"] += text
             on_text(text)
         if kind == "response.output_item.added" and item["type"] == "function_call":
             llm.calling()
-        if kind == "response.output_item.done" and item["type"] == "reasoning":
-            reasoning.append(item)
-        if kind == "response.output_item.done" and item["type"] == "function_call":
-            function = {"name": item["name"], "arguments": item["arguments"]}
-            reply.setdefault("tool_calls", []).append({"id": item["call_id"], "type": "function", "function": function})
+        if kind == "response.output_item.done":
+            output.append(item)
+        if kind == "response.completed":
+            output = response.get("output") or output
         if counted := response.get("usage"):
             tokens = counted["input_tokens"], counted["output_tokens"], counted["total_tokens"]
             llm.usage.update(zip(("prompt_tokens", "completion_tokens", "total_tokens"), tokens))
             llm.usage["prompt_tokens_details"] = counted.get("input_tokens_details")
-    if reasoning and "tool_calls" in reply:
-        reply["_extras"] = {"codex.reasoning": reasoning}
+    if not reply["content"]:  # a backend may send the text only in the final output
+        parts = (part for item in output if item["type"] == "message" for part in item["content"])
+        if text := "".join(part["text"] for part in parts if part["type"] == "output_text").lstrip():
+            reply["content"] = text
+            on_text(text)
+    reasoning = [item for item in output if item["type"] == "reasoning"]
+    for item in output:
+        if item["type"] == "function_call":
+            function = {"name": item["name"], "arguments": item["arguments"]}
+            reply.setdefault("tool_calls", []).append({"id": item["call_id"], "type": "function", "function": function})
+    if replay:
+        if not reply["content"] and not reply.get("tool_calls"):
+            raise ValueError(f"{provider.name}: persistent response finished without text or a function call")
+        if output:
+            reply["_extras"] = {replay: output}
+    elif reasoning and "tool_calls" in reply:
+        reply["_extras"] = {kept: reasoning}
     return llm.thought(reply, "\n\n".join(piece.get("text", "") for item in reasoning for piece in item.get("summary") or []))
 
 
 llm.PRESETS["codex"] = PRESET
-llm.APIS["codex"] = responses
+llm.PRESETS["responses"] = RESPONSES
+llm.APIS["codex"] = llm.APIS["responses"] = responses

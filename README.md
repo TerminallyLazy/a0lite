@@ -57,6 +57,19 @@ On Windows, run the same commands inside WSL.
 
 Then run `a0` or `a0lite`.
 
+## Persistent reasoning (beta)
+
+For a long task, choose **OpenAI Responses** in `/provider` (uses `OPENAI_API_KEY`), then:
+
+```text
+/model gpt-6.3-astra
+/reasoning persistent
+```
+
+[Persistent reasoning](https://developers.openai.com/api/docs/guides/persistent-reasoning) gives the model up to 24 hours per turn, including time waiting for local tools. It can cost more than fixed effort. Keep A0 Lite running: it streams in the foreground, not as a background job. The setting stays on for that model until `/reasoning default` or a fixed level such as `/reasoning high`.
+
+The Codex subscription provider can send the same request, but its backend may not support the beta. A0 Lite never switches to paid API access automatically.
+
 ## A0 Lite vs Pi
 
 | Metric | A0 Lite 0.10.0 | Pi 1.10.0 |

@@ -381,6 +381,150 @@ for i in range(5):
         self.assertEqual(Codex.asked[-1]["instructions"], "custom")
         self.assertEqual(Codex.asked[-1]["input"], second["input"][1:])
 
+    def test_persistent_responses_replay_the_exact_output_with_the_local_result(self):
+        from extensions import reasoning
+
+        model = "gpt-6.3-astra"
+        clock = {"type": "clock"}
+        own = {"reasoning": {"effort": "high"}, "tools": [clock, {"type": "web_search"}], "include": ["message.output_text.logprobs"]}
+        self.config.save({"provider": "responses", "model": model, "providers": {"responses": {"body": own}}})
+        self.assertIn("persistent", reasoning.known()[1])
+        asyncio.run(reasoning.reasoning("persistent"))
+        self.assertEqual(reasoning.level(), "persistent")
+        output = [
+            {"type": "reasoning_deadline", "deadline": "2026-12-08T14:00:00Z", "reason": "activated"},
+            {"type": "current_time_reminder", "current_time": "2026-12-07T14:00:00Z"},
+            {"type": "reasoning", "encrypted_content": "x", "summary": [{"type": "summary_text", "text": "hm"}]},
+            {"type": "clock_call", "call_id": "time"},
+            {"type": "clock_call_output", "call_id": "time", "output": "2026-12-07T14:20:00Z"},
+            {"type": "message", "role": "assistant", "phase": "commentary", "content": [{"type": "output_text", "text": "Checking"}]},
+            {"type": "function_call", "call_id": "c1", "name": "terminal", "arguments": "{}"},
+        ]
+        tools = [{"type": "function", "function": {"name": "terminal", "parameters": {}}}]
+        messages = [{"role": "user", "content": "check"}]
+        requests, seen = [], []
+
+        def serve(request, timeout):
+            requests.append((request, timeout))
+            first = len(requests) == 1
+            final = {"type": "message", "role": "assistant", "phase": "final_answer", "content": [{"type": "output_text", "text": "Done"}]}
+            events = []
+            if first:
+                events.append({"type": "response.output_text.delta", "delta": "Checking"})
+                events.append({"type": "response.output_item.done", "item": output[-1]})
+            events.append({"type": "response.completed", "response": {"output": output if first else [final]}})
+            return io.BytesIO("".join(f"data: {json.dumps(event)}\n\n" for event in events).encode())
+
+        self.enterContext(mock.patch.dict(os.environ, OPENAI_API_KEY="test"))
+        self.enterContext(mock.patch("urllib.request.urlopen", serve))
+        reply = asyncio.run(self.llm.complete(messages, seen.append, tools))
+        self.assertEqual([call["id"] for call in reply["tool_calls"]], ["c1"])
+        self.assertEqual(reply["_extras"]["llm.reasoning"], "hm")
+        messages += [json.loads(json.dumps(reply)), {"role": "tool", "tool_call_id": "c1", "content": "ok"}]
+        asyncio.run(self.llm.complete(messages, seen.append, tools))
+        self.assertEqual(seen, ["Checking", "Done"])
+        for request, timeout in requests:
+            self.assertEqual(request.full_url, "https://api.openai.com/v1/responses")
+            self.assertEqual(request.get_header("Authorization"), "Bearer test")
+            self.assertFalse(request.has_header("Chatgpt-account-id"))
+            self.assertGreaterEqual(timeout, 24 * 3600)
+            body = json.loads(request.data)
+            self.assertEqual((body["model"], body["store"], body["stream"]), (model, False, True))
+            self.assertEqual(body["reasoning"], {"summary": "auto", "experimental": {"persistent": {"deadline": "24h"}}})
+            self.assertEqual(body["include"], [*own["include"], "reasoning.encrypted_content"])
+            self.assertEqual(body["tools"], [{"type": "function", **tools[0]["function"]}, {"type": "web_search"}, clock])
+        first = json.loads(requests[0][0].data)["input"]
+        self.assertEqual(body["input"], [*first, *output, {"type": "function_call_output", "call_id": "c1", "output": "ok"}])
+        asyncio.run(reasoning.reasoning("low"))
+        self.assertEqual(reasoning.level(), "low")
+        asyncio.run(self.llm.complete(messages, seen.append))
+        request, timeout = requests[-1]
+        body = json.loads(request.data)
+        self.assertEqual((timeout, body["reasoning"]), (600, {"summary": "auto", "effort": "low"}))
+        self.assertNotIn(output[0], body["input"])
+        asyncio.run(reasoning.reasoning("default"))
+        self.assertNotIn("reasoning", self.llm.current()[0].body)
+
+    def test_codex_persistent_params_add_a_clock_and_do_not_retry_an_expired_deadline(self):
+        from extensions import params, reasoning
+        from plugins.a0lite.codex.extensions import codex
+
+        self.config.save({"provider": "codex", "model": "gpt-6.3-astra"})
+        self.config.set_env(codex.ACCESS, Codex.fresh)
+        params.params("reasoning/experimental/persistent/deadline=24h")
+        self.assertEqual(reasoning.level(), "persistent")
+        event = {"type": "response.incomplete", "response": {"incomplete_details": {"reason": "reasoning_deadline_exceeded"}}}
+        with mock.patch("urllib.request.urlopen", return_value=io.BytesIO(f"data: {json.dumps(event)}\n\n".encode())) as send:
+            with self.assertRaisesRegex(ValueError, "reasoning_deadline_exceeded"):
+                asyncio.run(self.llm.complete([]))
+        send.assert_called_once()
+        request = send.call_args.args[0]
+        self.assertEqual(request.full_url, codex.PRESET["url"] + "/responses")
+        self.assertEqual(request.get_header("Chatgpt-account-id"), "acct")
+        self.assertEqual(json.loads(request.data)["tools"], [{"type": "clock"}])
+        asyncio.run(reasoning.reasoning("default"))
+        self.assertEqual(self.llm.current()[0].body, {})
+        self.config.save({"model": "a"})
+        self.assertNotIn("persistent", reasoning.known()[1])
+
+    def test_persistent_rejects_conflicts_and_does_not_fall_back_to_text_tools(self):
+        from extensions import reasoning
+
+        self.config.save({"provider": "responses", "model": "gpt-6.3-astra"})
+        asyncio.run(reasoning.reasoning("persistent"))
+        provider, model = self.llm.current()
+        adapter = self.llm.APIS[provider.api]
+        for path, value in [("truncation", "auto"), ("conversation", "c"), ("multi_agent", {"enabled": True}), ("store", True)]:
+            with self.subTest(path=path), mock.patch.dict(provider.body, {path: value}), self.assertRaises(ValueError):
+                asyncio.run(adapter(provider, model, [], None, None))
+        with mock.patch.dict(provider.body["reasoning"], effort="high"), self.assertRaisesRegex(ValueError, "effort"):
+            asyncio.run(adapter(provider, model, [], None, None))
+        provider.body["reasoning"]["experimental"]["persistent"]["deadline"] = "1h"
+        with self.assertRaisesRegex(ValueError, "24h"):
+            asyncio.run(adapter(provider, model, [], None, None))
+        with mock.patch("urllib.request.urlopen", side_effect=RuntimeError("clock tool unavailable")) as send:
+            with self.assertRaisesRegex(ValueError, "clock tool unavailable"):
+                asyncio.run(self.llm.complete([], tools=[{"function": {"name": "terminal"}}]))
+        send.assert_called_once()
+        self.assertFalse(self.llm.without_tools)
+
+    def test_an_interrupted_persistent_run_is_not_resubmitted_before_the_first_text(self):
+        from extensions import reasoning
+
+        self.config.save({"provider": "responses", "model": "gpt-6.3-astra"})
+        asyncio.run(reasoning.reasoning("persistent"))
+        attempts = []
+
+        async def interrupted(*args, **kwargs):
+            attempts.append(1)
+            self.assertEqual(len(attempts), 1)
+            yield {"type": "response.created"}
+            raise ConnectionResetError("disconnected")
+
+        with mock.patch.object(self.llm, "events", interrupted), self.assertRaisesRegex(ValueError, "disconnected"):
+            asyncio.run(self.llm.complete([]))
+
+    def test_cancelling_a_stream_disconnects_the_provider_during_an_idle_read(self):
+        closed = threading.Event()
+
+        class Waiting(Model):
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.answer('data: {"type":"response.created"}\n\n')
+                self.connection.settimeout(3)
+                if not self.rfile.read(1):
+                    closed.set()
+
+        provider = self.llm.Provider("test", self.serve(Waiting), "")
+
+        async def cancel():
+            events = self.llm.events(provider, "/responses", {"stream": True}, timeout=86400)
+            await asyncio.wait_for(anext(events), 2)
+            await events.aclose()
+            self.assertTrue(await asyncio.to_thread(closed.wait, 2))
+
+        asyncio.run(cancel())
+
     def serve(self, handler) -> str:
         """Start a server of the handler; its address."""
         server = HTTPServer(("127.0.0.1", 0), handler)
