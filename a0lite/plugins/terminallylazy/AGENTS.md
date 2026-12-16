@@ -10,7 +10,7 @@ Optional plugins bundled with this fork. Keep the author and plugin names stable
 
 ## Local Contracts
 
-- Off by default. After a successful interactive turn, make at most one tool-free request using the active model, the prediction instruction and bounded user and answer text. Never include separate attachments or tool results.
+- Off by default. After a successful interactive turn, make at most one tool-free request using the active model, the prediction instruction and bounded user and answer text. Never include separate attachments or tool results. Skip prediction with persistent reasoning: a preview must not start another long run or enable a hosted clock.
 - Only preview in an idle, empty composer. Tab edits, Esc dismisses. Never submit or persist a preview. Discard stale or failed requests without exposing provider errors.
 
 ## Verification

@@ -10,7 +10,7 @@ The plugins A0 Lite ships with, under the author `a0lite`: features that work li
 | --- | --- | --- |
 | `acp` | `acp.py` | `acp`: A0 Lite as an agent of the Agent Client Protocol: the router a client starts and the worker of each session |
 | `anthropic` | `anthropic.py` | Claude as a provider: the Messages API of Anthropic |
-| `codex` | `codex.py` | A ChatGPT subscription as a provider: the sign-in, its tokens, the Responses API of Codex |
+| `codex` | `codex.py` | OpenAI Responses with an API key or a ChatGPT subscription, including the Codex sign-in and tokens |
 | `gemini` | `gemini.py` | Gemini as a provider: the Gemini API of Google |
 | `goal` | `goal.py`, and `prompts/goal.md` | `/goal`: an objective the agent is asked about after every turn until it rests |
 | `transcript` | `transcript.py` | `/transcript`: the whole conversation with tool calls and results |
@@ -64,16 +64,24 @@ The plugins A0 Lite ships with, under the author `a0lite`: features that work li
 - Usage: `promptTokenCount` is the prompt, everything else of `totalTokenCount` the completion, thoughts included; `cachedContentTokenCount` is `cached_tokens`.
 - A prompt that is blocked (`promptFeedback.blockReason`) and an error inside the stream are raised.
 
-### ChatGPT subscription (`codex/extensions/codex.py`)
+### OpenAI Responses and Codex (`codex/extensions/codex.py`)
 
+- `responses` uses `https://api.openai.com/v1`, `$OPENAI_API_KEY`, normal bearer authentication and `GET /models`. A provider with `"api": "responses"` uses the same adapter at its own URL. The separate `openai` provider still uses chat completions.
 - A provider with `"api": "codex"` is served by a ChatGPT subscription; the plugin brings the provider `codex` itself (titled `OpenAI Codex`, at `https://chatgpt.com/backend-api/codex` with `"key": ""` and the reasoning level in `reasoning/effort`). The backend is the one the Codex command line uses and is not a documented API: `CLIENT` is that command line's client id.
 - Sign-in: choosing the provider in the `/provider` dialog runs `login()`, the device code flow. A dialog shows the address to open and the code to enter there, and closes by itself once the user has signed in; after `VALID` (15 minutes) it says that the code is no longer valid. Esc leaves it and the provider is not chosen. With a sign-in already there the dialog asks first whether to keep it. `provider codex` by name does not sign in.
 - Tokens: `CODEX_ACCESS_TOKEN` and `CODEX_REFRESH_TOKEN` in the `.env` of the global config root, written by `grant(values)` with `config.set_env`. They are read from the files on every request, not from the environment, so a token another session renewed is the one used.
 - `sign` (`@before` of `llm.fetch`) puts the access token, its account id and `session-id` (the chat id or `a0lite` without a chat) into the provider's `headers`. An access token that runs out within a minute is renewed first. Without tokens, or when renewing is refused, the request fails with `SIGN_IN`.
-- Models come from `GET /models?client_version=<VERSION>`, by `slug`.
+- Only `codex` signs in, adds account headers and gets models by `slug` from `GET /models?client_version=<VERSION>`.
 - `responses` streams `POST /responses` with `store: false`. System messages join in one leading `developer` input so the prompt can be cached across turns. An explicit `body.instructions` replaces that message. GPT-6.2 and later place this field after the cacheable input.
 - `items` converts the remaining messages to `input_text`, `output_text` and `input_image` parts, calls to `function_call` and results to `function_call_output`. Tools go flat, without the `function` level. The provider's `body` is merged last. A tool call that starts to arrive is told to `llm.calling()`.
-- Reasoning: since nothing is stored at the backend, the reasoning of a reply comes back encrypted (`include: ["reasoning.encrypted_content"]`) and is sent again ahead of that reply's tool calls. It is kept with the reply, as `codex.reasoning` in the message's `_extras`, so it is saved and resumed with the chat, and any other provider gets the message without it. A summary of it is asked for (`reasoning: {summary: "auto"}`, which a `reasoning` of the provider's `body` adds to) and kept as `llm.reasoning`, to be read.
+- Reasoning: since nothing is stored at the backend, the reasoning of a reply comes back encrypted (`include: ["reasoning.encrypted_content"]`) and is sent again ahead of that reply's tool calls. It is kept with the reply, as `codex.reasoning` for Codex or `codex.reasoning.<provider>` for API keys in the message's `_extras`, so it is saved and resumed with the chat, and any other provider gets the message without it. A summary of it is asked for (`reasoning: {summary: "auto"}`, which a `reasoning` of the provider's `body` adds to) and kept as `llm.reasoning`, to be read.
+
+#### [Persistent reasoning](https://developers.openai.com/api/docs/guides/persistent-reasoning) (beta)
+
+- On `gpt-6.3-astra` with either API, `/reasoning persistent` clears effort and sets `reasoning.experimental.persistent.deadline` to `24h` for the model. A fixed level or `default` clears the deadline. The public Responses API documents the beta; availability on the subscription backend is unknown. Never switch endpoints or credentials automatically.
+- In this mode only, keep local functions alongside configured tools and exactly one hosted `clock`. Include encrypted reasoning even with a custom `include`. Reject other deadlines, fixed effort, `conversation`, `truncation`, enabled multi-agent, background or stored requests and overrides of stream or input history.
+- Stateless HTTP: replay each complete `output` array in order from `_extras["codex.output.<provider>"]` instead of rebuilding that reply. This preserves timing items, encrypted reasoning, message phases and calls across local results and chat resumes. Only `function_call` runs locally. Switching out of persistent mode sends ordinary messages instead. A0 Lite's own compaction replaces the history, not an API-side compaction.
+- Allow 24 hours plus the usual socket timeout. Once streaming begins, a disconnect, incomplete response (including `reasoning_deadline_exceeded`) or empty completion fails the turn rather than starting another run. A refused clock must not disable local functions.
 
 ### Goal (`goal/extensions/goal.py`)
 

@@ -1,7 +1,7 @@
 {
   "name": "a0lite/codex",
-  "title": "ChatGPT subscription",
-  "description": "A ChatGPT subscription as a provider: the sign-in, its tokens, the Responses API of Codex",
+  "title": "OpenAI Responses and Codex",
+  "description": "Responses with an OpenAI API key or a ChatGPT subscription through Codex",
   "version": "0.1.0",
   "a0lite": ">=0.1"
 }

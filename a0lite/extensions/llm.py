@@ -10,10 +10,12 @@ import functools
 import http.client
 import json
 import re
+import socket
 import threading
 import time
 import urllib.error
 import urllib.request
+from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -23,6 +25,7 @@ from core.extensions import Call, after, extensible
 from . import tooltext
 
 
+TIMEOUT = 600  # seconds without a reply from the provider
 WAITS = ((0, 60), (15 * 60, 5 * 60), (2 * 3600, 15 * 60))  # seconds since the first failure -> seconds between tries from then on
 
 
@@ -92,12 +95,12 @@ def auth(provider: Provider) -> dict[str, str]:
 
 
 @extensible
-def fetch(provider: Provider, path: str, body: dict | None = None):
+def fetch(provider: Provider, path: str, body: dict | None = None, *, timeout: int = TIMEOUT):
     """Open a request to the provider, a POST when there is a body; blocks, so call it from a thread."""
     headers = {"Content-Type": "application/json", "User-Agent": "a0lite", **auth(provider), **provider.headers}
     data = json.dumps(body).encode() if body else None
     try:
-        return urllib.request.urlopen(urllib.request.Request(provider.url.rstrip("/") + path, data, headers), timeout=600)
+        return urllib.request.urlopen(urllib.request.Request(provider.url.rstrip("/") + path, data, headers), timeout=timeout)
     except urllib.error.HTTPError as e:
         kind = Unavailable if passing(e.code) else RuntimeError
         with e:
@@ -128,26 +131,40 @@ def calling() -> None:
     """A piece of a tool call arrived. Nothing here: whoever shows what the model does extends it."""
 
 
-async def events(provider: Provider, path: str, body: dict):
+async def events(provider: Provider, path: str, body: dict, *, timeout: int = TIMEOUT):
     """The events of a streamed `POST` as they come: the request runs in a thread that hands every event to the loop."""
     loop, queue = asyncio.get_running_loop(), asyncio.Queue()
+    connection, stopped = None, False
 
     def receive() -> None:
+        nonlocal connection
         try:
-            with fetch(provider, path, body) as response:
+            with fetch(provider, path, body, timeout=timeout) as response:
+                with suppress(AttributeError):  # urllib exposes no public way to interrupt a blocked read
+                    connection = response.fp.raw._sock
+                if stopped:
+                    return
                 for line in response:
                     if line.startswith(b"data:") and line[5:].strip() != b"[DONE]":
                         loop.call_soon_threadsafe(queue.put_nowait, json.loads(line[5:]))
             last = None
         except Exception as e:
             last = e
-        loop.call_soon_threadsafe(queue.put_nowait, last)
+        connection = None
+        if not stopped:
+            loop.call_soon_threadsafe(queue.put_nowait, last)
 
     threading.Thread(target=receive, daemon=True).start()
-    while (event := await queue.get()) is not None:
-        if isinstance(event, Exception):
-            raise event
-        yield event
+    try:
+        while (event := await queue.get()) is not None:
+            if isinstance(event, Exception):
+                raise event
+            yield event
+    finally:
+        stopped = True
+        if sock := connection:
+            with suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
 
 
 def plain(messages: list[dict]) -> list[dict]:

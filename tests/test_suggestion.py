@@ -165,6 +165,10 @@ class Composer(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("tools", bodies[0])
         self.assertIn("Predict", bodies[0]["input"][0]["content"])
         self.assertIn("tools", provider.body)
+        provider.body["reasoning"] = {"experimental": {"persistent": {"deadline": "24h"}}}
+        with patch.object(self.llm, "current", return_value=(provider, "gpt-6.3-astra")), patch.object(self.llm, "events", events):
+            self.assertEqual(await self.suggestion.predict("test", "ready"), "")
+        self.assertEqual(len(bodies), 1)
 
     async def test_latest_turn_wins_even_if_cancel_is_ignored(self):
         started, release = asyncio.Event(), asyncio.Event()

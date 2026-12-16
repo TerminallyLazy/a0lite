@@ -37,6 +37,8 @@ def offerable(text: str, request: str) -> str:
 async def predict(request: str, answer: str) -> str:
     """Sample the active provider once, bypassing turn retries, empty-reply healing and cache accounting."""
     provider, model = llm.current()
+    if provider.body.get("reasoning", {}).get("experimental", {}).get("persistent"):
+        return ""  # a preview must not start another day-long run with a hosted clock
     # Request body overrides must not replace our prompt or enable provider-side tools.
     omit = {"tools", "tool_choice", "parallel_tool_calls", "instructions", "system", "messages", "input", "contents", "systemInstruction"}
     provider = replace(provider, body={key: value for key, value in provider.body.items() if key not in omit})
